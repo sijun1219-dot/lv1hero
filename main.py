@@ -24,7 +24,9 @@ USE_DB = bool(SUPABASE_URL and SUPABASE_KEY)
 app = FastAPI()
 
 # 이벤트 이미지: 저장소의 images 폴더를 https://<서버 주소>/img/ 로 내보낸다
+SQUARE_IMAGE_PATH = "/art/261201-v5"
 if game.IMAGE_DIR.is_dir():
+    app.mount(SQUARE_IMAGE_PATH, StaticFiles(directory=game.IMAGE_DIR), name="square_art")
     app.mount("/img", StaticFiles(directory=game.IMAGE_DIR), name="img")
 # 이미지 주소 앞에 붙일 서버 주소. Render가 RENDER_EXTERNAL_URL을 자동으로 넣어 준다.
 PUBLIC_URL = (os.environ.get("PUBLIC_URL") or os.environ.get("RENDER_EXTERNAL_URL") or "").rstrip("/")
@@ -77,6 +79,8 @@ def kakao_response(reply, base_url=""):
         if card.get("image"):      # 이미지가 있으면 이미지 카드, 없으면 글 카드
             image = card["image"]
             if image.startswith("/"):          # images 폴더의 파일이면 서버 주소를 앞에 붙인다
+                if image.startswith("/img/"):
+                    image = SQUARE_IMAGE_PATH + image[4:]
                 image = (PUBLIC_URL or base_url) + image
             body["thumbnail"] = {"imageUrl": image, "fixedRatio": True}
             body["description"] = card["desc"][:230]
