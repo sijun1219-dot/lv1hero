@@ -699,7 +699,7 @@ def shop_screen(state, pre=None, purchase=None):
         buttons.append("프로필")
     card = sword_card(meta)
     if purchase:
-        card = art_card("강화 성공 · " + purchase, pre, "forge")
+        card = art_card("강화 성공 · " + purchase["name"], pre, "upgrade_" + purchase["key"])
     return _reply([pre, "\n".join(lines)], buttons, card)
 
 
@@ -728,7 +728,7 @@ def buy(state, up):
         return shop_screen(state, f"검의 기억이 부족하다. ({meta['memory']}/{price})")
     meta["memory"] -= price
     meta["upgrades"][up["key"]] = level(meta, up["key"]) + 1
-    return shop_screen(state, f"'{up['name']}'을(를) 얻었다. (검의 기억 -{price})", purchase=up["name"])
+    return shop_screen(state, f"'{up['name']}'을(를) 얻었다. (검의 기억 -{price})", purchase=up)
 
 
 def begin_run(state, attr, rng):
