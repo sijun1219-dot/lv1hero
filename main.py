@@ -78,7 +78,7 @@ def kakao_response(reply, base_url=""):
             image = card["image"]
             if image.startswith("/"):          # images 폴더의 파일이면 서버 주소를 앞에 붙인다
                 image = (PUBLIC_URL or base_url) + image
-            body["thumbnail"] = {"imageUrl": image}
+            body["thumbnail"] = {"imageUrl": image, "fixedRatio": True}
             body["description"] = card["desc"][:230]
             outputs.append({"basicCard": body})
         else:

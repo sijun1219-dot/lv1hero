@@ -73,8 +73,9 @@ def load_data(path=DATA_FILE):
         if image is None:
             # 엑셀에 주소가 없으면 images 폴더에서 '이벤트ID.jpg'(또는 .png)를 찾아 쓴다
             for ext in ("jpg", "jpeg", "png"):
-                if (IMAGE_DIR / f"{row[0]}.{ext}").exists():
-                    image = f"/img/{row[0]}.{ext}"
+                image_id = row[7] if re.fullmatch(r"E[0-9]+", str(row[7])) else row[0]
+                if (IMAGE_DIR / f"{image_id}.{ext}").exists():
+                    image = f"/img/{image_id}.{ext}"
                     break
         # 본문 맨 앞의 【 제목 】 줄은 카드 제목과 겹치므로 지운다
         text = re.sub(r"^\s*【[^】]*】\s*", "", str(row[4] or ""), count=1)
@@ -130,11 +131,17 @@ def load_data(path=DATA_FILE):
             if row[0]:
                 params[str(row[0])] = _num(row[2])
 
-    return {"events": events, "order": order, "epilogues": epilogues,
+    callbacks = {}
+    if "장면 회수" in wb.sheetnames:
+        for event_id, condition, text in wb["장면 회수"].values:
+            if event_id in events and text:
+                callbacks.setdefault(event_id, []).append((condition, text))
+    return {"callbacks": callbacks, "events": events, "order": order, "epilogues": epilogues,
             "upgrades": upgrades, "rewards": rewards, "params": params}
 
 
 DATA = load_data()
+TALENTS = ("근력", "날렵함", "약초 지식", "눈썰미")
 
 
 # ------------------------------------------------------------------ 영구 기록(meta)
@@ -234,6 +241,7 @@ def status_detail(r):
     item_txt = [f"{k} {v}개" if v > 1 else k for k, v in items.items()]
     lines = [
         status_line(r), "",
+        f"타고난 특기: {r.get('talent') or '없음'}",
         f"능력: {join(r['abilities'])}",
         f"아이템: {join(item_txt)}",
         f"동료: {join(r['companions'])}",
@@ -288,6 +296,8 @@ def _meets_all(r, spec):
         if tok.startswith("확률:") or ":" not in tok:
             continue
         kind, name = [x.strip() for x in tok.split(":", 1)]
+        if kind == "특기" and name != r.get("talent"):
+            return False
         if kind == "능력" and name not in r["abilities"]:
             return False
         if kind == "아이템" and name not in r["items"]:
@@ -530,6 +540,14 @@ def event_screen(state, pre=None):
     r = state["run"]
     ev = DATA["events"][r["current"]]
     title = f"[{ev['chapter']}장] {ev['title']}"
+    body = ev["text"]
+    for condition, extra in DATA["callbacks"].get(ev["id"], []):
+        if meets(r, condition):
+            body += "\n\n" + extra
+    for choice in ev["choices"]:
+        need = choice["need"] or ""
+        if need.startswith("특기:") and not meets(r, need):
+            body += f"\n🔒 {choice['label'].removeprefix('✨ ')} · {need[3:]} 필요"
     labels = [c["label"] for c in visible_choices(r, ev)] or [CONTINUE]
     quick = []
     if POTION in r["items"] and r["hp"] < r["hp_max"]:
@@ -537,12 +555,12 @@ def event_screen(state, pre=None):
     quick.append("상태")
     head = (pre + "\n\n" if pre else "") + status_line(r)
     image = event_image(r, ev)
-    fits = (len(ev["text"]) <= IMAGE_CARD_TEXT) if image else (len(title) + len(ev["text"]) <= TEXT_CARD_TEXT)
+    fits = (len(body) <= IMAGE_CARD_TEXT) if image else (len(title) + len(body) <= TEXT_CARD_TEXT)
     if fits and len(labels) <= CARD_BUTTONS and len(title) <= 50:
-        card = {"title": title, "desc": ev["text"], "image": image, "buttons": labels}
+        card = {"title": title, "desc": body, "image": image, "buttons": labels}
         return _reply([head], quick, card)
     # 카드에 담기지 않으면 글 말풍선과 아래 버튼으로 보여 준다
-    return _reply([head, f"{title}\n\n{ev['text']}"], labels + quick)
+    return _reply([head, f"{title}\n\n{body}"], labels + quick)
 
 
 def ending_screen(state, pre, rng):
@@ -636,8 +654,11 @@ def begin_run(state, attr, rng):
     state["run"] = new_run(meta, attr)
     state["mode"] = None
     r = state["run"]
+    last = meta.get("last_talent")
+    r["talent"] = rng.choice([talent for talent in TALENTS if talent != last])
+    meta["last_talent"] = r["talent"]
     advance(r, meta, "자동", rng)
-    notes = []
+    notes = [f"이번 용사의 특기 · {r['talent']}"]
     if r["abilities"]:
         notes.append(f"선대 용사의 유품에서 '{', '.join(r['abilities'])}'을(를) 물려받았다.")
     if attr:
