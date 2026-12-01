@@ -145,6 +145,55 @@ TALENTS = ("근력", "날렵함", "약초 지식", "눈썰미")
 
 
 # ------------------------------------------------------------------ 영구 기록(meta)
+SWORD_NAMES = ("투박한 철검", "벼린 철검", "청동날개 검", "푸른 룬검", "은익의 기사검", "여명의 성검", "광휘의 성검")
+
+
+SWORD_THRESHOLDS = (0, 150, 330, 540, 780, 1050, 1350)
+BATTLE_XP = {"E201": 8, "E290": 15, "E490": 10, "E491": 12, "E492": 20,
+             "E691": 22, "E692": 25, "E693": 28, "E694": 32, "E790": 50}
+KING_RESULTS = {"E696": "E691", "E697": "E692", "E698": "E693", "E699": "E694"}
+KING_DEFEATS = {boss: f"fall_{boss}" for boss in KING_RESULTS.values()}
+
+
+def sword_stage(xp):
+    return sum(xp >= threshold for threshold in SWORD_THRESHOLDS[1:])
+
+
+def legacy_sword_xp(completed):
+    completed = min(max(0, completed), 30)
+    stage, partial = divmod(completed, 5)
+    base = SWORD_THRESHOLDS[stage]
+    if partial:
+        base += partial * (SWORD_THRESHOLDS[stage + 1] - base) // 5
+    return base
+
+
+def sword_card(meta):
+    xp = meta["sword_xp"]
+    stage = sword_stage(xp)
+    progress = f"다음 진화까지 {SWORD_THRESHOLDS[stage + 1] - xp} XP" if stage < 6 else "최종 형태"
+    return art_card(SWORD_NAMES[stage], f"누적 {xp} XP · {progress}", f"sword{stage}")
+
+
+def battle_reward(meta, r, battle):
+    amount = BATTLE_XP.get(battle)
+    if not amount or battle in r.get("rewarded_battles", []):
+        return ""
+    r.setdefault("rewarded_battles", []).append(battle)
+    before = sword_stage(meta["sword_xp"])
+    meta["sword_xp"] += amount
+    r["sword_xp"] = meta["sword_xp"]
+    stage = sword_stage(r["sword_xp"])
+    note = f"\n\n성검 경험치 +{amount} · 누적 {r['sword_xp']} XP"
+    if stage > before:
+        note += f"\n성검 진화 · {SWORD_NAMES[stage]}! 새로운 숨은 선택이 열렸다."
+    return note
+
+
+def art_card(title, desc, asset):
+    return {"title": title, "desc": desc, "image": f"/img/{asset}.jpg", "buttons": []}
+
+
 def new_meta():
     return {"memory": 0, "upgrades": {}, "endings": [], "runs": 0, "deaths": 0,
             "best": 0, "daily": "", "legacy": []}
@@ -158,7 +207,13 @@ def ensure(state):
         state["run"] = None
     meta = new_meta()
     meta.update(state["meta"])
+    # 이전 버전에서 증명 가능한 종료 횟수. 포기한 판은 포함하지 않는다.
+    if "sword_xp" not in meta:
+        completed = meta.get("sword_runs", meta["deaths"] + sum(e != DEFEAT_ENDING for e in meta["endings"]))
+        meta["sword_xp"] = legacy_sword_xp(completed)
     state["meta"] = meta
+    if state.get("run"):
+        state["run"]["sword_xp"] = meta["sword_xp"]
     state.setdefault("run", None)
     state.setdefault("mode", None)
     return state
@@ -296,6 +351,8 @@ def _meets_all(r, spec):
         if tok.startswith("확률:") or ":" not in tok:
             continue
         kind, name = [x.strip() for x in tok.split(":", 1)]
+        if kind == "성검" and sword_stage(r.get("sword_xp", 0)) < int(name):
+            return False
         if kind == "특기" and name != r.get("talent"):
             return False
         if kind == "능력" and name not in r["abilities"]:
@@ -507,6 +564,8 @@ def finish_run(state, ending_id, rng):
     else:
         out = [f"검의 기억 +{total}"] + lines
     out += ["", f"보유한 검의 기억: {meta['memory']}"]
+    card = sword_card(meta)
+    out.append(f"{card['title']} · {card['desc']}")
     if meta["legacy"]:
         out.append(f"다음 용사가 물려받는 능력: {', '.join(meta['legacy'])}")
     return "\n".join(out)
@@ -556,6 +615,8 @@ def event_screen(state, pre=None):
     head = (pre + "\n\n" if pre else "") + status_line(r)
     image = event_image(r, ev)
     fits = (len(body) <= IMAGE_CARD_TEXT) if image else (len(title) + len(body) <= TEXT_CARD_TEXT)
+    if fits and image and len(labels) > CARD_BUTTONS:
+        return _reply([head], labels + quick, {"title": title, "desc": body, "image": image, "buttons": []})
     if fits and len(labels) <= CARD_BUTTONS and len(title) <= 50:
         card = {"title": title, "desc": body, "image": image, "buttons": labels}
         return _reply([head], quick, card)
@@ -573,12 +634,25 @@ def ending_screen(state, pre, rng):
         if extra:
             lines += ["", "· · ·", ""] + extra
     reward = finish_run(state, ev["id"], rng)
-    return _reply([pre, "\n".join(lines), reward], END_BUTTONS)
+    assets = {"E791": "victory", "E792": "thronefall", "E793": "E702", "E795": "E001"}
+    return _reply(["\n\n".join(filter(None, [pre, "\n".join(lines)])), reward], END_BUTTONS,
+                  art_card(ev["title"], "이 용사의 이야기가 검에 새겨졌다.", assets[ev["id"]]))
 
 
 def death_screen(state, pre, rng):
     msg = "체력이 다했다.\n\n당신의 검은 길 위에 남았다. 언젠가 누군가 그 앞에 잠시 설 것이다."
+    r = state["run"]
+    event = DATA["events"].get(r["current"], {})
+    parent = DATA["events"].get(r.get("parent"), {})
+    asset = None
+    if event.get("type") == "보스" or parent.get("type") == "보스" or r["current"] in ("E495", "E496", "E696", "E697", "E698", "E699", "E695", "E295", "E201"):
+        asset = {2: "E290" if r["current"] != "E201" else "E201", 4: "knightfall", 6: "kingsfall", 7: "thronefall"}.get(r["chapter"])
+    current = r["current"]
+    king = KING_RESULTS.get(current, "E694" if current == "E695" else current)
+    asset = KING_DEFEATS.get(king, asset)
     reward = finish_run(state, None, rng)
+    if asset:
+        return _reply([pre, reward], END_BUTTONS, art_card("길 위에 남은 검", msg, asset))
     return _reply([pre, msg, reward], END_BUTTONS)
 
 
@@ -601,7 +675,7 @@ def intro_screen():
     return _reply([], ["게임 시작", "광장", "기록"], card)
 
 
-def hub_screen(state, pre=None):
+def hub_screen(state, pre=None, purchase=None):
     meta = state["meta"]
     lines = ["— 광장 —", "돌바닥에 꽂힌 검들이 다음 용사를 기다린다.", "",
              f"보유한 검의 기억: {meta['memory']}", ""]
@@ -617,7 +691,10 @@ def hub_screen(state, pre=None):
     buttons = buttons[:9] + ["새 게임"]
     if len(buttons) < 10:
         buttons.append("기록")
-    return _reply([pre, "\n".join(lines)], buttons)
+    card = sword_card(meta)
+    if purchase:
+        card = art_card("강화 성공 · " + purchase, pre, "forge")
+    return _reply([pre, "\n".join(lines)], buttons, card)
 
 
 def record_screen(state):
@@ -633,7 +710,7 @@ def record_screen(state):
         seen = e in meta["endings"]
         lines.append(("✔ " + DATA["events"][e]["title"]) if seen else "· ???")
     buttons = ["이어하기"] if state["run"] else ["새 게임", "광장"]
-    return _reply(["\n".join(lines)], buttons)
+    return _reply(["\n".join(lines)], buttons, sword_card(meta))
 
 
 def buy(state, up):
@@ -645,7 +722,7 @@ def buy(state, up):
         return hub_screen(state, f"검의 기억이 부족하다. ({meta['memory']}/{price})")
     meta["memory"] -= price
     meta["upgrades"][up["key"]] = level(meta, up["key"]) + 1
-    return hub_screen(state, f"'{up['name']}'을(를) 얻었다. (검의 기억 -{price})")
+    return hub_screen(state, f"'{up['name']}'을(를) 얻었다. (검의 기억 -{price})", purchase=up["name"])
 
 
 def begin_run(state, attr, rng):
@@ -654,11 +731,12 @@ def begin_run(state, attr, rng):
     state["run"] = new_run(meta, attr)
     state["mode"] = None
     r = state["run"]
+    r["sword_xp"] = meta["sword_xp"]
     last = meta.get("last_talent")
     r["talent"] = rng.choice([talent for talent in TALENTS if talent != last])
     meta["last_talent"] = r["talent"]
     advance(r, meta, "자동", rng)
-    notes = [f"이번 용사의 특기 · {r['talent']}"]
+    notes = [f"이번 용사의 특기 · {r['talent']}  |  {sword_card(meta)['title']}"]
     if r["abilities"]:
         notes.append(f"선대 용사의 유품에서 '{', '.join(r['abilities'])}'을(를) 물려받았다.")
     if attr:
@@ -766,6 +844,8 @@ def handle(state, utterance, rng=random):
 
     # 연계 이벤트로 넘어가거나 되돌아오는 것은 '이벤트를 넘긴 것'으로 치지 않는다
     tgt = DATA["events"].get(target)
+    if ev["id"] in BATTLE_XP and target in KING_RESULTS:
+        pre += battle_reward(meta, r, ev["id"])
     if tgt and tgt["type"] == "연계":
         if ev["type"] != "연계":
             r["parent"] = ev["id"]
@@ -777,6 +857,9 @@ def handle(state, utterance, rng=random):
     if ev["type"] == "연계" and r.get("parent"):
         ev = DATA["events"][r["parent"]]   # 연계 이벤트에서 결판이 나면 원래 이벤트를 넘긴 것으로 친다
     r["parent"] = None
+
+    if target != DEFEAT_ENDING:
+        pre += battle_reward(meta, r, ev["id"])
 
     # 마족의 피: 새로 걸렸으면 설명을 붙이고, 이미 걸려 있었으면 체력이 조금씩 줄어든다
     if BLOOD in r["status"] and not had_blood:
