@@ -35,7 +35,7 @@ CMD_CONTINUE = ("이어하기", "계속")
 CMD_STATUS = ("상태", "상태 보기")
 CMD_POTION = ("물약 사용", "물약")
 CMD_HUB = ("광장",)
-CMD_RECORD = ("기록",)
+CMD_RECORD = ("기록", "프로필")
 NO_ATTR = "각인 없이 시작"
 
 
@@ -675,9 +675,15 @@ def intro_screen():
     return _reply([], ["게임 시작", "광장", "기록"], card)
 
 
-def hub_screen(state, pre=None, purchase=None):
+def hub_screen():
+    card = art_card("광장", "돌바닥에 꽂힌 검들이 다음 용사를 기다린다.", "plaza")
+    card["buttons"] = ["프로필", "상점", "새 게임"]
+    return _reply([], [], card)
+
+
+def shop_screen(state, pre=None, purchase=None):
     meta = state["meta"]
-    lines = ["— 광장 —", "돌바닥에 꽂힌 검들이 다음 용사를 기다린다.", "",
+    lines = ["— 상점 —",
              f"보유한 검의 기억: {meta['memory']}", ""]
     buttons = []
     for up in DATA["upgrades"]:
@@ -688,9 +694,9 @@ def hub_screen(state, pre=None, purchase=None):
         else:
             lines.append(f"· {up['name']}{stage} — {up['desc']} [기억 {price}]")
             buttons.append(up["name"])
-    buttons = buttons[:9] + ["새 게임"]
+    buttons = buttons[:9] + ["광장"]
     if len(buttons) < 10:
-        buttons.append("기록")
+        buttons.append("프로필")
     card = sword_card(meta)
     if purchase:
         card = art_card("강화 성공 · " + purchase, pre, "forge")
@@ -700,7 +706,7 @@ def hub_screen(state, pre=None, purchase=None):
 def record_screen(state):
     meta = state["meta"]
     endings = [e for e in DATA["order"] if DATA["events"][e]["type"] == "엔딩"]
-    lines = ["— 기록 —", "",
+    lines = ["— 프로필 —", "",
              f"플레이 횟수: {meta['runs']}판",
              f"쓰러진 횟수: {meta['deaths']}번",
              f"가장 멀리 간 곳: {meta['best']}장" if meta["best"] else "가장 멀리 간 곳: 아직 없음",
@@ -717,12 +723,12 @@ def buy(state, up):
     meta = state["meta"]
     price = next_price(meta, up)
     if price is None:
-        return hub_screen(state, f"'{up['name']}'은(는) 이미 끝까지 강화했다.")
+        return shop_screen(state, f"'{up['name']}'은(는) 이미 끝까지 강화했다.")
     if meta["memory"] < price:
-        return hub_screen(state, f"검의 기억이 부족하다. ({meta['memory']}/{price})")
+        return shop_screen(state, f"검의 기억이 부족하다. ({meta['memory']}/{price})")
     meta["memory"] -= price
     meta["upgrades"][up["key"]] = level(meta, up["key"]) + 1
-    return hub_screen(state, f"'{up['name']}'을(를) 얻었다. (검의 기억 -{price})", purchase=up["name"])
+    return shop_screen(state, f"'{up['name']}'을(를) 얻었다. (검의 기억 -{price})", purchase=up["name"])
 
 
 def begin_run(state, attr, rng):
@@ -768,7 +774,7 @@ def handle(state, utterance, rng=random):
                 return begin_run(state, a, rng)
         if text == NO_ATTR:
             return begin_run(state, None, rng)
-        if text not in CMD_HUB + CMD_RECORD:
+        if text not in CMD_HUB + CMD_RECORD + ("상점",):
             return _reply(["아래 버튼 중에서 골라 주세요."],
                           [f"{a}으로 시작" for a in attrs] + [NO_ATTR])
         state["mode"] = None
@@ -786,13 +792,15 @@ def handle(state, utterance, rng=random):
         if text in CMD_NEW or text == CMD_FORFEIT:
             return start_game(state, rng)
         if text in CMD_HUB:
-            return hub_screen(state)
+            return hub_screen()
+        if text == "상점":
+            return shop_screen(state)
         for up in DATA["upgrades"]:
             if text == up["name"]:
                 return buy(state, up)
         if meta["runs"] == 0:
             return intro_screen()
-        return hub_screen(state)
+        return hub_screen()
 
     # 판 진행 중
     if text == CMD_FORFEIT:
@@ -801,7 +809,7 @@ def handle(state, utterance, rng=random):
     if text in CMD_NEW:
         return _reply(["진행 중인 모험이 있다. 포기하면 이번 판의 검의 기억은 얻지 못한다."],
                       [CMD_FORFEIT, "이어하기"])
-    if text in CMD_HUB:
+    if text in CMD_HUB or text == "상점":
         return event_screen(state, "광장은 모험이 끝난 뒤에 들를 수 있다.")
     if text in CMD_STATUS:
         scr = event_screen(state)
