@@ -170,8 +170,8 @@ def legacy_sword_xp(completed):
 
 def sword_card(meta):
     xp = meta["sword_xp"]
-    stage = sword_stage(xp)
-    progress = f"다음 진화까지 {SWORD_THRESHOLDS[stage + 1] - xp} XP" if stage < 6 else "최종 형태"
+    stage = meta["sword_form"]
+    progress = ("광장에서 진화 가능" if sword_stage(xp) > stage else f"다음 진화까지 {SWORD_THRESHOLDS[stage + 1] - xp} XP") if stage < 6 else "최종 형태"
     return art_card(SWORD_NAMES[stage], f"누적 {xp} XP · {progress}", f"sword{stage}")
 
 
@@ -180,14 +180,9 @@ def battle_reward(meta, r, battle):
     if not amount or battle in r.get("rewarded_battles", []):
         return ""
     r.setdefault("rewarded_battles", []).append(battle)
-    before = sword_stage(meta["sword_xp"])
     meta["sword_xp"] += amount
-    r["sword_xp"] = meta["sword_xp"]
-    stage = sword_stage(r["sword_xp"])
-    note = f"\n\n성검 경험치 +{amount} · 누적 {r['sword_xp']} XP"
-    if stage > before:
-        note += f"\n성검 진화 · {SWORD_NAMES[stage]}! 새로운 숨은 선택이 열렸다."
-    return note
+    return f"\n\n성검 경험치 +{amount} · 누적 {meta['sword_xp']} XP"
+
 
 
 def art_card(title, desc, asset):
@@ -211,9 +206,14 @@ def ensure(state):
     if "sword_xp" not in meta:
         completed = meta.get("sword_runs", meta["deaths"] + sum(e != DEFEAT_ENDING for e in meta["endings"]))
         meta["sword_xp"] = legacy_sword_xp(completed)
+    meta.setdefault("sword_form", sword_stage(meta["sword_xp"]))
     state["meta"] = meta
     if state.get("run"):
-        state["run"]["sword_xp"] = meta["sword_xp"]
+        run = state["run"]
+        run["sword_form"] = meta["sword_form"]
+        # 기존 저장에서 이미 돌파 보상을 받은 뒤 기수 대화/전투로 돌아간 경우.
+        if run.get("current") in ("E694", "E695") and "E694" in run.get("rewarded_battles", []):
+            run["current"], run["parent"] = "E699", "E694"
     state.setdefault("run", None)
     state.setdefault("mode", None)
     return state
@@ -351,7 +351,7 @@ def _meets_all(r, spec):
         if tok.startswith("확률:") or ":" not in tok:
             continue
         kind, name = [x.strip() for x in tok.split(":", 1)]
-        if kind == "성검" and sword_stage(r.get("sword_xp", 0)) < int(name):
+        if kind == "성검" and r["sword_form"] < int(name):
             return False
         if kind == "특기" and name != r.get("talent"):
             return False
@@ -376,8 +376,14 @@ def _meets_all(r, spec):
     return True
 
 
+def knight_power_needed(r):
+    return 14 if any(piece in r["clues"] for piece in ("교대 구호 앞말", "교대 구호 뒷말")) else 16
+
+
 def roll_check(r, check, rng):
     """판정. 비어 있으면 항상 성공."""
+    if check == "교대 전투":
+        return effective_power(r) >= knight_power_needed(r)
     if not check:
         return True
     m = re.match(r"^전투력\s*>=\s*(\d+)$", check)
@@ -431,6 +437,9 @@ def apply_gain(r, spec, notes, rng):
                 r["status"].remove(name)
                 notes.append(f"{name}가 가라앉았다")
             continue
+        if kind == "소모" and name in r["items"]:
+            r["items"].remove(name)
+            notes.append(f"아이템 사용: {name}")
         if kind == "능력":
             if name not in r["abilities"]:
                 r["abilities"].append(name)
@@ -482,6 +491,17 @@ def build_queue(r, meta, chapter, rng):
     intro = [e["id"] for e in evs if e["type"] in ("시작", "장 도입")]
     randoms = [e["id"] for e in evs if e["type"] == "무작위"]
     bosses = [e["id"] for e in evs if e["type"] == "보스"]
+    if chapter == 2:
+        return ["E201", "E210"]
+    if chapter == 1:
+        recent = set(meta.get("village_seen", []))
+        chosen = []
+        for _ in range(3):
+            event_id = rng.choices(randoms, weights=[1 if n in recent else 4 for n in randoms])[0]
+            chosen.append(event_id)
+            randoms.remove(event_id)
+        meta["village_seen"] = []
+        return intro + chosen + ["E110", "E113"]
     rng.shuffle(randoms)
     for e in evs:
         if e["type"] != "숨김":
@@ -499,6 +519,17 @@ def build_queue(r, meta, chapter, rng):
 def advance(r, meta, target, rng):
     """다음 이벤트로 이동. target이 '자동'이면 장 진행 규칙대로."""
     if target and target != "자동" and target in DATA["events"]:
+        if target in ("E211", "E221"):
+            kind, ending = ("사막 사건", "E216") if target == "E211" else ("늪 사건", "E226")
+            pool = [e["id"] for e in DATA["events"].values() if e["type"] == kind]
+            scenes = rng.sample(pool, 2)
+            # Keep both slots random, with at least one usable learned skill when possible.
+            eligible = [n for n in pool if any(
+                (c["need"] or "").startswith("능력:") and meets(r, c["need"])
+                for c in DATA["events"][n]["choices"])]
+            if eligible and not any(n in eligible for n in scenes):
+                scenes[rng.randrange(2)] = rng.choice(eligible)
+            r["queue"] = scenes + [ending, "E290"]
         if target in r["queue"]:
             r["queue"].remove(target)
         r["current"] = target
@@ -511,6 +542,8 @@ def advance(r, meta, target, rng):
         r["chapter"] += 1
         r["queue"] = build_queue(r, meta, r["chapter"], rng)
     r["current"] = r["queue"].pop(0)
+    if r["chapter"] == 1 and DATA["events"][r["current"]]["type"] == "무작위":
+        meta.setdefault("village_seen", []).append(r["current"])
 
 
 # ------------------------------------------------------------------ 판 종료와 보상
@@ -592,7 +625,9 @@ def event_image(r, ev):
     return None
 
 
-END_BUTTONS = ["새 게임", "광장", "기록"]
+def end_buttons(state):
+    meta = state["meta"]
+    return ["광장", "기록"] if sword_stage(meta["sword_xp"]) > meta["sword_form"] else ["새 게임", "광장", "기록"]
 
 
 def event_screen(state, pre=None):
@@ -600,6 +635,11 @@ def event_screen(state, pre=None):
     ev = DATA["events"][r["current"]]
     title = f"[{ev['chapter']}장] {ev['title']}"
     body = ev["text"]
+    if ev["id"] == "E492":
+        pieces = sum(x in r["clues"] for x in ("교대 구호 앞말", "교대 구호 뒷말"))
+        body += (f"\n\n교대 구호 {pieces}/2 · " +
+                 ("완성한 구호로 기사를 해방할 수 있다." if pieces == 2 else
+                  f"정면 돌파 전투력 {effective_power(r)}/{knight_power_needed(r)} · 실패하면 이번 모험이 끝난다."))
     for condition, extra in DATA["callbacks"].get(ev["id"], []):
         if meets(r, condition):
             body += "\n\n" + extra
@@ -635,7 +675,7 @@ def ending_screen(state, pre, rng):
             lines += ["", "· · ·", ""] + extra
     reward = finish_run(state, ev["id"], rng)
     assets = {"E791": "victory", "E792": "thronefall", "E793": "E702", "E795": "E001"}
-    return _reply(["\n\n".join(filter(None, [pre, "\n".join(lines)])), reward], END_BUTTONS,
+    return _reply(["\n\n".join(filter(None, [pre, "\n".join(lines)])), reward], end_buttons(state),
                   art_card(ev["title"], "이 용사의 이야기가 검에 새겨졌다.", assets[ev["id"]]))
 
 
@@ -652,8 +692,8 @@ def death_screen(state, pre, rng):
     asset = KING_DEFEATS.get(king, asset)
     reward = finish_run(state, None, rng)
     if asset:
-        return _reply([pre, reward], END_BUTTONS, art_card("길 위에 남은 검", msg, asset))
-    return _reply([pre, msg, reward], END_BUTTONS)
+        return _reply([pre, reward], end_buttons(state), art_card("길 위에 남은 검", msg, asset))
+    return _reply([pre, msg, reward], end_buttons(state))
 
 
 WELCOME_TEXT = (
@@ -673,6 +713,27 @@ def intro_screen():
             break
     card = {"title": "레벨 1 용사", "desc": WELCOME_TEXT, "image": image, "buttons": ["게임 시작"]}
     return _reply([], ["게임 시작", "광장", "기록"], card)
+
+
+EVOLUTIONS = (
+    ("검날에 남은 수백 번의 떨림이 광장의 불빛 아래 한 줄로 모인다. 용사가 처음 검을 쥐던 그 자리에, 은빛 날이 선다.", "다리 옆 노병", "칼등의 흠을 맞춘다"),
+    ("고개를 넘어온 발소리가 검신 안에서 울린다. 녹슨 빛이 비늘처럼 떨어지자, 가드 양쪽으로 청동 날개가 펼쳐진다.", "고개의 두목", "옛 통행패를 비춘다"),
+    ("용사와 함께 들었던 교대의 종이 빈 광장에 울린다. 종소리가 그칠 때마다 칼날 위에 푸른 룬이 한 자씩 깨어난다.", "타락한 기사의 마지막 명령", "교대의 종을 울린다"),
+    ("용사가 누군가의 앞을 막아섰던 순간들이 은빛 깃으로 돋아난다. 마지막 깃이 펴지자, 오래된 기사의 맹세가 날에 비친다.", "제1석 바르곤", "방패의 맹세를 읽는다"),
+    ("검 끝에서 가느다란 금빛이 번진다. 용사가 밤을 새워 지켜 낸 길들이 한데 이어져, 광장의 돌바닥 위로 첫 새벽이 흐른다.", "제4석 검은 기수", "새벽길을 밝힌다"),
+    ("이 검을 들었던 모든 용사의 그림자가 광장에 모인다. 저마다 남긴 작은 불꽃이 검신에 스며들자, 왕좌까지 닿을 한 줄기 광휘가 솟는다.", "마왕의 왕좌", "광휘를 나눈다"),
+)
+
+
+def evolution_screen(meta):
+    previous = meta["sword_form"]
+    stage = previous + 1
+    story, place, choice = EVOLUTIONS[previous]
+    desc = f"{SWORD_NAMES[previous]} → {SWORD_NAMES[stage]}\n\n{story}\n\n✦ {place}에서 히든 선택지 ‘{choice}’가 열립니다."
+    card = art_card(f"성검 진화 · {SWORD_NAMES[stage]}", desc, f"sword{stage}")
+    meta["sword_form"] = stage
+    card["buttons"] = ["광장"]
+    return _reply([], [], card)
 
 
 def hub_screen():
@@ -737,7 +798,7 @@ def begin_run(state, attr, rng):
     state["run"] = new_run(meta, attr)
     state["mode"] = None
     r = state["run"]
-    r["sword_xp"] = meta["sword_xp"]
+    r["sword_form"] = meta["sword_form"]
     last = meta.get("last_talent")
     r["talent"] = rng.choice([talent for talent in TALENTS if talent != last])
     meta["last_talent"] = r["talent"]
@@ -789,6 +850,8 @@ def handle(state, utterance, rng=random):
 
     # 판이 진행 중이 아닐 때: 광장
     if r is None:
+        if sword_stage(meta["sword_xp"]) > meta["sword_form"] and (text in CMD_HUB + CMD_NEW or text == CMD_FORFEIT):
+            return evolution_screen(meta)
         if text in CMD_NEW or text == CMD_FORFEIT:
             return start_game(state, rng)
         if text in CMD_HUB:
@@ -805,6 +868,8 @@ def handle(state, utterance, rng=random):
     # 판 진행 중
     if text == CMD_FORFEIT:
         state["run"] = None
+        if sword_stage(meta["sword_xp"]) > meta["sword_form"]:
+            return evolution_screen(meta)
         return start_game(state, rng)
     if text in CMD_NEW:
         return _reply(["진행 중인 모험이 있다. 포기하면 이번 판의 검의 기억은 얻지 못한다."],
@@ -847,13 +912,15 @@ def handle(state, utterance, rng=random):
         apply_gain(r, choice["fail_gain"], notes, rng)
     pre = result + (f"\n\n({', '.join(notes)})" if notes else "")
 
+    if target == "기사전 패배":
+        r["hp"] = 0
     if r["hp"] <= 0:
         return death_screen(state, pre, rng)
 
     # 연계 이벤트로 넘어가거나 되돌아오는 것은 '이벤트를 넘긴 것'으로 치지 않는다
     tgt = DATA["events"].get(target)
-    if ev["id"] in BATTLE_XP and target in KING_RESULTS:
-        pre += battle_reward(meta, r, ev["id"])
+    if target in KING_RESULTS:
+        pre += battle_reward(meta, r, KING_RESULTS[target])
     if tgt and tgt["type"] == "연계":
         if ev["type"] != "연계":
             r["parent"] = ev["id"]
