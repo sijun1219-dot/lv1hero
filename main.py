@@ -12,6 +12,9 @@ from fastapi import FastAPI, Request
 from fastapi.concurrency import run_in_threadpool
 from fastapi.staticfiles import StaticFiles
 
+from threading import Lock
+from copy import deepcopy
+import arena
 import game
 
 logging.basicConfig(level=logging.INFO)
@@ -24,7 +27,7 @@ USE_DB = bool(SUPABASE_URL and SUPABASE_KEY)
 app = FastAPI()
 
 # 이벤트 이미지: 저장소의 images 폴더를 https://<서버 주소>/img/ 로 내보낸다
-SQUARE_IMAGE_PATH = "/art/261201-v5"
+SQUARE_IMAGE_PATH = "/art/261203-v5"
 if game.IMAGE_DIR.is_dir():
     app.mount(SQUARE_IMAGE_PATH, StaticFiles(directory=game.IMAGE_DIR), name="square_art")
     app.mount("/img", StaticFiles(directory=game.IMAGE_DIR), name="img")
@@ -62,6 +65,68 @@ def save_state(user_id, state):
     r.raise_for_status()
 
 
+_wallet_lock = Lock()
+
+
+def update_wallet(key, change):
+    # Conditional writes keep purchases and the daily reward idempotent across workers.
+    with _wallet_lock:
+        for _ in range(6):
+            previous = load_state(key)
+            current = deepcopy(previous)
+            notice = change(current)
+            if current == previous:
+                return current, notice
+            version = previous.get("version", 0)
+            current["version"] = version + 1
+            if not USE_DB:
+                save_state(key, current)
+                return current, notice
+            url = f"{SUPABASE_URL}/rest/v1/players"
+            if not previous:
+                response = _http.post(url, headers=_headers({"Prefer":"resolution=ignore-duplicates,return=representation"}),
+                                      params={"on_conflict":"user_id"}, json={"user_id":key, "state":current})
+            else:
+                response = _http.patch(url, headers=_headers({"Prefer":"return=representation"}),
+                                       params={"user_id":"eq."+key, "state->>version":"eq."+str(version)},
+                                       json={"state":current})
+            response.raise_for_status()
+            if response.json():
+                return current, notice
+    raise RuntimeError("동시 변경된 인장 지갑")
+
+
+def hero_standing(key):
+    if USE_DB:
+        response = _http.post(f"{SUPABASE_URL}/rest/v1/rpc/hero_standing",
+                              headers=_headers(), json={"member_key":key})
+        response.raise_for_status()
+        rows = response.json()
+        return rows[0] if rows else {}
+    heroes = sorted(((k, v) for k, v in list(_memory.items()) if k.startswith("hero:")),
+                    key=lambda pair: (-pair[1]["power"], pair[0]))
+    for position, (member, hero) in enumerate(heroes, 1):
+        if member == key:
+            return {"position":position, "population":len(heroes), "hero":hero}
+    return {}
+
+
+def arena_members(prefix):
+    if not USE_DB:
+        return [row for key, row in list(_memory.items()) if key.startswith(prefix)]
+    rows = []
+    while True:
+        response = _http.get(f"{SUPABASE_URL}/rest/v1/players",
+                             params={"user_id": "like." + prefix + "*", "select": "state",
+                                     "order": "user_id.asc", "limit": 100, "offset": len(rows)},
+                             headers=_headers())
+        response.raise_for_status()
+        page = response.json()
+        rows.extend(item["state"] for item in page)
+        if len(page) < 100:
+            return rows
+
+
 def kakao_response(reply, base_url=""):
     """게임 엔진의 결과를 카카오 스킬 응답(JSON)으로 바꾼다.
     말풍선은 최대 3개, 한 개는 1000자까지, 버튼은 최대 10개·14자까지."""
@@ -72,7 +137,7 @@ def kakao_response(reply, base_url=""):
         body = {
             "title": card["title"][:50],
             "description": card["desc"],
-            "buttons": [{"label": b[:14], "action": "message", "messageText": b}
+            "buttons": [{"label": "도전하기" if b.startswith("도전하기 ") else b[:14], "action": "message", "messageText": b}
                         for b in card["buttons"][:3]],
             "buttonLayout": "vertical",
         }
@@ -87,6 +152,22 @@ def kakao_response(reply, base_url=""):
             outputs.append({"basicCard": body})
         else:
             outputs.append({"textCard": body})
+    if reply.get("hero_report"):
+        report = reply["hero_report"]
+        item = {"title": report["title"], "description": report["desc"],
+                "thumbnail": {"imageUrl": (PUBLIC_URL or base_url) + SQUARE_IMAGE_PATH + "/" + report["image"].split("/")[-1], "fixedRatio": True}}
+        if card:
+            # Keep the ending artwork and the full verdict within three Kakao bubbles.
+            if len(outputs) == 3 and len(outputs[0]["simpleText"]["text"]) + len(outputs[1]["simpleText"]["text"]) + 2 <= 1000:
+                outputs[:2] = [{"simpleText": {"text": "\n\n".join(x["simpleText"]["text"] for x in outputs[:2])}}]
+            if len(outputs) == 3:
+                outputs[-1] = {"carousel": {"type": "basicCard", "items": [outputs[-1]["basicCard"], item]}}
+            else:
+                outputs.append({"basicCard": item})
+        else:
+            if len(outputs) == 3:
+                outputs[0:2] = [{"simpleText": {"text": "\n\n".join(x["simpleText"]["text"] for x in outputs[:2])[:1000]}}]
+            outputs.append({"basicCard": item})
     if not outputs:
         outputs = [{"simpleText": {"text": "…"}}]
     return {
@@ -94,7 +175,7 @@ def kakao_response(reply, base_url=""):
         "template": {
             "outputs": outputs,
             "quickReplies": [
-                {"label": b[:14], "action": "message", "messageText": b}
+                {"label": "도전하기" if b.startswith("도전하기 ") else b[:14], "action": "message", "messageText": b}
                 for b in reply["buttons"][:10]
             ],
         },
@@ -138,6 +219,15 @@ async def skill(request: Request):
         user = (body.get("userRequest") or {}).get("user") or {}
         user_id = user.get("id") or "anonymous"
         state = await run_in_threadpool(load_state, user_id)
+        req = body.get("userRequest") or {}
+        group = (req.get("botGroupKey") or (req.get("user") or {}).get("properties", {}).get("botGroupKey")
+                 or body.get("botGroupKey"))
+        reply = await run_in_threadpool(arena.play, utterance, state, user_id, group,
+                                        load_state, save_state, arena_members, wallet_update=update_wallet, standing=hero_standing)
+        if reply is not None:
+            if utterance == "결투방 개설" or utterance.startswith("결투방 입장 "):
+                await run_in_threadpool(save_state, user_id, state)
+            return kakao_response(reply, base_url)
         reply = game.handle(state, utterance)
         await run_in_threadpool(save_state, user_id, state)
         return kakao_response(reply, base_url)

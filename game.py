@@ -7,6 +7,7 @@ events.xlsx를 읽어 게임을 진행한다.
   state["meta"] : 판이 끝나도 남는 것 (검의 기억, 강화, 본 엔딩, 플레이 횟수)
   state["run"]  : 지금 진행 중인 판 (없으면 None)
 """
+import styles
 import random
 import re
 from datetime import datetime, timedelta, timezone
@@ -89,6 +90,7 @@ def load_data(path=DATA_FILE):
         if not row[0] or row[0] not in events or not row[2]:
             continue
         events[row[0]]["choices"].append({
+            "style": row[19] if len(row)>19 else None, "score": _num(row[17]), "fail_score": _num(row[18]),
             "no": _num(row[1]), "label": str(row[2]), "need": row[3], "check": row[4],
             "text": row[5] or "", "hp": _num(row[6]), "gold": _num(row[7]), "power": _num(row[8]),
             "gain": row[9], "next": row[10] or "자동",
@@ -513,7 +515,7 @@ def build_queue(r, meta, chapter, rng):
         if not meets(r, appear):
             continue
         randoms.insert(rng.randrange(len(randoms) + 1), e["id"])
-    return intro + randoms + bosses
+    return intro + randoms + bosses + (["E509"] if chapter == 5 else [])
 
 
 def advance(r, meta, target, rng):
@@ -547,9 +549,71 @@ def advance(r, meta, target, rng):
 
 
 # ------------------------------------------------------------------ 판 종료와 보상
+TRANSMISSION_COST = (25, 35, 45, 55, 65, 80, 95, 115, 140, 170)
+
+
+def transmission_screen(meta, text):
+    stage = meta.get("transmission", 0)
+    if not any(n != DEFEAT_ENDING for n in meta["endings"]):
+        return _reply(["마왕과의 여정을 패배 이외의 엔딩으로 마치면 전승이 열립니다."], ["광장"])
+    if stage == len(TRANSMISSION_COST):
+        return _reply(["선대의 전승 10단계 · 대표 용사 전투력 +10"], ["광장"])
+    cost = TRANSMISSION_COST[stage]
+    button = f"전승 {stage + 1}단계 구입"
+    note = ""
+    if text == button:
+        if meta["memory"] < cost:
+            note = "검의 기억이 부족합니다. "
+        else:
+            meta["memory"] -= cost
+            meta["transmission"] = stage + 1
+            return _reply([f"선대의 전승 {stage+1}단계 · 기억 {cost} 사용. 대표 등록 시 새 강화가 적용됩니다."], ["대표 등록","선대의 전승","광장"])
+    return _reply([f"{note}선대의 전승 {stage}/10 · 보유 기억 {meta['memory']}\n다음 단계 비용 {cost} · 평가 및 결투 전투력 +1"], [button,"광장"])
+
+
+def best_feat(r, ending):
+    if ending and ending != DEFEAT_ENDING and len(r.get("front_victories", [])) == 4:
+        return "네 왕을 꺾은 검", 10
+    if r.get("watch_relieved") and r.get("shield_break"):
+        return "마지막 교대", 8
+    if r.get("signal_break"):
+        return "등을 맡긴 전우", 5
+    return "", 0
+
+
+def hero_grade(total, ending):
+    for threshold, grade, name, line in (
+        (215, "S", "광장의 전설", "돌에 새길 이름을 묻자, 광장의 검들이 먼저 빛났다."),
+        (115, "A", "황혼 성벽의 방패", "그림자의 파도가 당신의 방패에서 갈라진다. 등 뒤의 창문에는 저녁 불이 켜진다."),
+        (85, "B", "꺾이지 않는 기수", "깃대가 부러지자 당신은 깃발을 검에 묶었다. 흩어진 전열이 그 아래 다시 모인다."),
+        (50, "C", "별길을 잇는 인도자", "눈보라가 길을 삼킨 밤, 당신이 찍은 별자리를 따라 등불들이 산을 넘는다."),
+        (0, "D", "마지막 불씨의 수호자", "재를 걷어 낸 두 손 안에 불씨 하나. 마을 사람들은 그 빛으로 당신을 기억한다."),
+    ):
+        if total >= threshold and (grade != "S" or ending in ("E791", "E793", "E795")):
+            return grade, name, line
+
+
+def hero_report(r, ending=None, training=0):
+    choices = sum(r.get("hero_points", {}).values())
+    strength = r["power"] + COMPANION_BONUS * len(r["companions"])
+    sword = r["sword_form"] * 4
+    feat, points = best_feat(r, ending)
+    total = choices + strength + sword + points + training
+    grade, name, line = hero_grade(total, ending)
+    deed = r.get("hero_deed")
+    memory = f"이번 여정의 한 장면 · {deed}" if deed else f"이번 여정 · {r['chapter']}막 도달"
+    if points:
+        memory += f"\n위업 ✦ {feat} +{points}"
+    return art_card(f"{grade} · {name} | {total}점", f"{line}\n전투 스타일 · {styles.dominant(r)}\n\n{memory}\n선택 {choices} + 전투력·동료 {strength} + 성검 {sword} + 전승 {training}", "rank_" + grade)
+
+
 def finish_run(state, ending_id, rng):
     """판을 끝내고 검의 기억을 지급한다. (보상 설명 문자열을 돌려준다)"""
     meta, r = state["meta"], state["run"]
+    meta["report_style"] = styles.dominant(r)
+    meta["report_ending"] = ending_id
+    meta["last_hero_report"] = hero_report(r, ending_id, meta.get("transmission", 0))
+    meta["report_training"] = meta.get("transmission", 0)
     rw = DATA["rewards"]
     lines, total = [], 0
 
@@ -664,6 +728,11 @@ def event_screen(state, pre=None):
     return _reply([head, f"{title}\n\n{body}"], labels + quick)
 
 
+def with_report(reply, meta):
+    reply["hero_report"] = meta["last_hero_report"]
+    return reply
+
+
 def ending_screen(state, pre, rng):
     r = state["run"]
     ev = DATA["events"][r["current"]]
@@ -674,9 +743,9 @@ def ending_screen(state, pre, rng):
         if extra:
             lines += ["", "· · ·", ""] + extra
     reward = finish_run(state, ev["id"], rng)
-    assets = {"E791": "victory", "E792": "thronefall", "E793": "E702", "E795": "E001"}
-    return _reply(["\n\n".join(filter(None, [pre, "\n".join(lines)])), reward], end_buttons(state),
-                  art_card(ev["title"], "이 용사의 이야기가 검에 새겨졌다.", assets[ev["id"]]))
+    assets = {"E791": "victory", "E792": "thronefall", "E793": "ending_two", "E795": "ending_turnip"}
+    return with_report(_reply(["\n\n".join(filter(None, [pre, "\n".join(lines)])), reward], end_buttons(state),
+                  art_card(ev["title"], "이 용사의 이야기가 검에 새겨졌다.", assets[ev["id"]])), state["meta"])
 
 
 def death_screen(state, pre, rng):
@@ -692,8 +761,8 @@ def death_screen(state, pre, rng):
     asset = KING_DEFEATS.get(king, asset)
     reward = finish_run(state, None, rng)
     if asset:
-        return _reply([pre, reward], end_buttons(state), art_card("길 위에 남은 검", msg, asset))
-    return _reply([pre, msg, reward], end_buttons(state))
+        return with_report(_reply([pre, reward], end_buttons(state), art_card("길 위에 남은 검", msg, asset)), state["meta"])
+    return with_report(_reply([pre, msg, reward], end_buttons(state)), state["meta"])
 
 
 WELCOME_TEXT = (
@@ -739,7 +808,7 @@ def evolution_screen(meta):
 def hub_screen():
     card = art_card("광장", "돌바닥에 꽂힌 검들이 다음 용사를 기다린다.", "plaza")
     card["buttons"] = ["프로필", "상점", "새 게임"]
-    return _reply([], [], card)
+    return _reply([], ["결투장","선대의 전승"], card)
 
 
 def shop_screen(state, pre=None, purchase=None):
@@ -850,6 +919,8 @@ def handle(state, utterance, rng=random):
 
     # 판이 진행 중이 아닐 때: 광장
     if r is None:
+        if text == "선대의 전승" or text.startswith("전승 "):
+            return transmission_screen(meta, text)
         if sword_stage(meta["sword_xp"]) > meta["sword_form"] and (text in CMD_HUB + CMD_NEW or text == CMD_FORFEIT):
             return evolution_screen(meta)
         if text in CMD_NEW or text == CMD_FORFEIT:
@@ -867,10 +938,12 @@ def handle(state, utterance, rng=random):
 
     # 판 진행 중
     if text == CMD_FORFEIT:
+        meta["report_style"] = styles.dominant(r)
+        meta["report_ending"] = None
+        meta["last_hero_report"] = hero_report(r, training=meta.get("transmission", 0))
+        meta["report_training"] = meta.get("transmission", 0)
         state["run"] = None
-        if sword_stage(meta["sword_xp"]) > meta["sword_form"]:
-            return evolution_screen(meta)
-        return start_game(state, rng)
+        return _reply(["모험을 마쳤다."], end_buttons(state), meta["last_hero_report"])
     if text in CMD_NEW:
         return _reply(["진행 중인 모험이 있다. 포기하면 이번 판의 검의 기억은 얻지 못한다."],
                       [CMD_FORFEIT, "이어하기"])
@@ -902,7 +975,26 @@ def handle(state, utterance, rng=random):
 
     notes = []
     had_blood = BLOOD in r["status"]
-    if roll_check(r, choice["check"], rng):
+    success = roll_check(r, choice["check"], rng)
+    if success:
+        if ev["id"] == "E492" and text == "교대 구호를 외친다":
+            r["watch_relieved"] = True
+        if ev["id"] == "E691" and text == "방패가 기울 때 벤다":
+            r["shield_break"] = True
+        if ev["id"] == "E691" and text == "교대 신호를 보낸다":
+            r["signal_break"] = True
+        if ev["id"] in KING_DEFEATS and choice.get("no") == 1:
+            wins = r.setdefault("front_victories", [])
+            if ev["id"] not in wins:
+                wins.append(ev["id"])
+    styles.record(r, ev["id"], choice)
+    points = choice.get("score" if success else "fail_score", 0)
+    earned = r.setdefault("hero_points", {})
+    if points and ev["id"] not in earned:
+        earned[ev["id"]] = points
+        if success:
+            r["hero_deed"] = f"{ev['title']} · {choice['label']}"
+    if success:
         result, target = choice["text"], choice["next"]
         apply_delta(r, choice["hp"], choice["gold"], choice["power"], notes)
         apply_gain(r, choice["gain"], notes, rng)
@@ -969,4 +1061,8 @@ def handle(state, utterance, rng=random):
                 f"· 이벤트를 넘길 때마다 체력 -{miasma_damage(meta)}\n· 쉼터에서는 줄지 않는다")
     if DATA["events"][r["current"]]["type"] == "엔딩":
         return ending_screen(state, pre, rng)
+    if ev["id"] == "E492" and choice["label"] in ("교대 구호를 외친다", "✦ 교대의 종을 울린다"):
+        card = art_card("마지막 교대", "풀밭에 내려놓은 투구 위로 안개가 걷힌다.", "knightrelease")
+        card["buttons"] = ["이어하기"]
+        return _reply([pre, status_line(r)], [], card)
     return event_screen(state, pre)
